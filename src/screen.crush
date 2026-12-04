@@ -280,8 +280,8 @@ pub fn box(buf, x, y, w, h, style) {
 
 // --- rendering -------------------------------------------------------------
 
-// A complete frame: home, every row, then a reset if any style was used. The
-// caller can write this instead of a diff whenever the screen may be dirty.
+// A complete frame: home, every row, then a reset. The caller can write this
+// instead of a diff whenever the screen may be dirty.
 pub fn render(buf) {
     let out = home()
     let current = no_style()
@@ -304,15 +304,16 @@ pub fn render(buf) {
 }
 
 // The same frame without a single escape: for pipes, logs and snapshots.
+// Every row, including the last, ends with a newline: a host may buffer its
+// stdout until a newline arrives (crush-pkg's runner does), so a plain frame
+// ends where it can be flushed.
 pub fn render_plain(buf) {
     let out = ""
     for y in 0..buf.h {
         for x in 0..buf.w {
             out = out + buf.cells[y * buf.w + x].g
         }
-        if y < buf.h - 1 {
-            out = out + "\n"
-        }
+        out = out + "\n"
     }
     return out
 }

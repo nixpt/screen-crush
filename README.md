@@ -62,7 +62,8 @@ with `str.split(s, "")`.
 - `render_diff(prev, next)` — only the escapes for cells that changed: a cursor
   move per changed cell, one SGR change when the style changes, and a closing
   reset. If the size changed it falls back to `render(next)`.
-- `render_plain(buf)` — glyphs and newlines, no escapes at all.
+- `render_plain(buf)` — glyphs and newlines, no escapes at all. Every row,
+  including the last, ends with `\n`.
 
 The diff is proven, not assumed: `tests/test_screen.crush` holds a small ANSI
 interpreter, applies `render_diff(prev, next)` to a virtual terminal showing
@@ -75,6 +76,13 @@ seeded random frames, plus every single-cell change of a 5×3 frame.
   yet (crush-ast#636). A game reads lines or plays itself.
 - No terminal size query: draw into a buffer you sized yourself.
 - No `io.flush`: write the whole frame (or diff) in one `io.write`.
+- **stdout buffering.** `crush-pkg run` does not flush stdout until a newline
+  or program exit (crush-ast `crates/crush-pkg/src/runners.rs`), so a frame
+  written with `io.write` can sit in the buffer while `time.sleep` runs. A
+  plain frame ends in a newline and flushes; a frame of cursor moves does not
+  (a trailing newline would scroll the terminal). Until the runtime grows a
+  flush (crush-ast#636), run animated games with `crush run -L <src dirs>`, or
+  append a newline when the target is a pipe.
 - No colour negotiation: `NO_COLOR` and the palette belong to the caller; pass
   `""` as the style when colour is off.
 
