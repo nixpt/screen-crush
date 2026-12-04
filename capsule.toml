@@ -1,0 +1,11 @@
+[capsule]
+name        = "screen"
+version     = "0.1.0"
+description = "Terminal screen control and a frame buffer (zero capabilities): ANSI escapes, a styled cell grid, full and diff rendering, and a plain-text mode for pipes and tests."
+entry       = "src/screen.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []

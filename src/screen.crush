@@ -1,0 +1,358 @@
+// screen — terminal control strings and a frame buffer.
+//
+// Every function returns a string. The caller decides when to write it:
+//
+//   io.write(screen.alt_screen(true))
+//   io.write(screen.render(frame))
+//   io.write(screen.render_diff(prev, frame))
+//   io.write(screen.alt_screen(false))
+//
+// Nothing here touches a capability: the escape sequences are plain strings and
+// the frame buffer is plain maps, so a test can prove what a diff does to a
+// virtual terminal without one.
+//
+// Styles are SGR parameter strings, not escape sequences: "" is plain, "1" is
+// bold, "31" is red, "38;5;200" is a 256-colour foreground. The frame buffer
+// stores the parameter string per cell, and the renderers wrap it in ESC[...m
+// when the style changes. fg(), bg(), bold(), dim() and reverse() build those
+// strings; with_style() joins several of them.
+
+fn esc() {
+    return conv.chr(27)
+}
+
+// A style that no SGR parameter string can equal, so the first cell always
+// emits its own style.
+fn no_style() {
+    return conv.chr(1)
+}
+
+// --- control sequences -----------------------------------------------------
+
+pub fn clear() {
+    return esc() + "[2J"
+}
+
+pub fn home() {
+    return esc() + "[H"
+}
+
+// 1-based row and column, like every terminal.
+pub fn move(row, col) {
+    return esc() + "[" + conv.to_str(row) + ";" + conv.to_str(col) + "H"
+}
+
+pub fn hide_cursor() {
+    return esc() + "[?25l"
+}
+
+pub fn show_cursor() {
+    return esc() + "[?25h"
+}
+
+// The alternate screen: on=true enters it, on=false restores the shell.
+pub fn alt_screen(on) {
+    if on {
+        return esc() + "[?1049h"
+    }
+    return esc() + "[?1049l"
+}
+
+pub fn reset() {
+    return esc() + "[0m"
+}
+
+// Wrap an SGR parameter string in the escape that applies it.
+pub fn sgr(params) {
+    if params == "" {
+        return reset()
+    }
+    return esc() + "[" + params + "m"
+}
+
+// --- styles ----------------------------------------------------------------
+
+fn named_fg(name) {
+    if name == "black" {
+        return "30"
+    }
+    if name == "red" {
+        return "31"
+    }
+    if name == "green" {
+        return "32"
+    }
+    if name == "yellow" {
+        return "33"
+    }
+    if name == "blue" {
+        return "34"
+    }
+    if name == "magenta" {
+        return "35"
+    }
+    if name == "cyan" {
+        return "36"
+    }
+    if name == "white" {
+        return "37"
+    }
+    if name == "bright_black" or name == "grey" or name == "gray" {
+        return "90"
+    }
+    if name == "bright_red" {
+        return "91"
+    }
+    if name == "bright_green" {
+        return "92"
+    }
+    if name == "bright_yellow" {
+        return "93"
+    }
+    if name == "bright_blue" {
+        return "94"
+    }
+    if name == "bright_magenta" {
+        return "95"
+    }
+    if name == "bright_cyan" {
+        return "96"
+    }
+    if name == "bright_white" {
+        return "97"
+    }
+    return ""
+}
+
+fn named_bg(name) {
+    let code = named_fg(name)
+    if code == "" {
+        return ""
+    }
+    return conv.to_str(conv.to_int(code) + 10)
+}
+
+// A foreground: a name from the sixteen, or a 0..255 index.
+pub fn fg(color) {
+    if conv.type_of(color) == "int" {
+        return "38;5;" + conv.to_str(color)
+    }
+    return named_fg(color)
+}
+
+pub fn bg(color) {
+    if conv.type_of(color) == "int" {
+        return "48;5;" + conv.to_str(color)
+    }
+    return named_bg(color)
+}
+
+pub fn bold() {
+    return "1"
+}
+
+pub fn dim() {
+    return "2"
+}
+
+pub fn reverse() {
+    return "7"
+}
+
+// Join the non-empty parts with ';', so fg/bg/attributes compose.
+pub fn with_style(parts) {
+    let out = ""
+    for i in 0..len(parts) {
+        let part = parts[i]
+        if part != "" {
+            if out != "" {
+                out = out + ";"
+            }
+            out = out + part
+        }
+    }
+    return out
+}
+
+// --- frame buffer ----------------------------------------------------------
+
+// A w x h grid of {"g": glyph, "s": style} cells, row-major. The glyph is one
+// character, stored whole: box-drawing characters are multi-byte, and nothing
+// here ever slices a string by byte offset.
+pub fn buffer(w, h, fill_glyph) {
+    let cells = []
+    for y in 0..h {
+        for x in 0..w {
+            cells.push({"g": fill_glyph, "s": ""})
+        }
+    }
+    return {"w": w, "h": h, "cells": cells}
+}
+
+// A copy, so render_diff() can be checked against the frame it started from.
+pub fn copy(buf) {
+    let cells = []
+    for i in 0..len(buf.cells) {
+        let cell = buf.cells[i]
+        cells.push({"g": cell.g, "s": cell.s})
+    }
+    return {"w": buf.w, "h": buf.h, "cells": cells}
+}
+
+fn inside(buf, x, y) {
+    return x >= 0 and y >= 0 and x < buf.w and y < buf.h
+}
+
+// Put one character. Writes outside the buffer are ignored, never an error;
+// an empty glyph is ignored too. Returns the buffer for chaining.
+pub fn put(buf, x, y, glyph, style) {
+    if not inside(buf, x, y) {
+        return buf
+    }
+    if str.len(glyph) == 0 {
+        return buf
+    }
+    let cell = buf.cells[y * buf.w + x]
+    cell.g = str.char_at(glyph, 0)
+    cell.s = style
+    return buf
+}
+
+// Write a string from (x, y) to the right, one cell per character. Characters
+// past the edge are dropped.
+pub fn text(buf, x, y, s, style) {
+    let chars = str.split(s, "")
+    for i in 0..len(chars) {
+        put(buf, x + i, y, chars[i], style)
+    }
+    return buf
+}
+
+// Fill a w x h block.
+pub fn fill(buf, x, y, w, h, glyph, style) {
+    for dy in 0..h {
+        for dx in 0..w {
+            put(buf, x + dx, y + dy, glyph, style)
+        }
+    }
+    return buf
+}
+
+// An ASCII frame around the region: +---+ top and bottom, | on the sides.
+pub fn rect(buf, x, y, w, h, style) {
+    if w <= 0 or h <= 0 {
+        return buf
+    }
+    for dx in 0..w {
+        put(buf, x + dx, y, "-", style)
+        put(buf, x + dx, y + h - 1, "-", style)
+    }
+    for dy in 0..h {
+        put(buf, x, y + dy, "|", style)
+        put(buf, x + w - 1, y + dy, "|", style)
+    }
+    put(buf, x, y, "+", style)
+    put(buf, x + w - 1, y, "+", style)
+    put(buf, x, y + h - 1, "+", style)
+    put(buf, x + w - 1, y + h - 1, "+", style)
+    return buf
+}
+
+// A box-drawing frame: ┌─┐ │ └─┘. Each glyph is one cell, as always.
+pub fn box(buf, x, y, w, h, style) {
+    if w <= 0 or h <= 0 {
+        return buf
+    }
+    for dx in 0..w {
+        put(buf, x + dx, y, "─", style)
+        put(buf, x + dx, y + h - 1, "─", style)
+    }
+    for dy in 0..h {
+        put(buf, x, y + dy, "│", style)
+        put(buf, x + w - 1, y + dy, "│", style)
+    }
+    put(buf, x, y, "┌", style)
+    put(buf, x + w - 1, y, "┐", style)
+    put(buf, x, y + h - 1, "└", style)
+    put(buf, x + w - 1, y + h - 1, "┘", style)
+    return buf
+}
+
+// --- rendering -------------------------------------------------------------
+
+// A complete frame: home, every row, then a reset if any style was used. The
+// caller can write this instead of a diff whenever the screen may be dirty.
+pub fn render(buf) {
+    let out = home()
+    let current = no_style()
+    for y in 0..buf.h {
+        if y > 0 {
+            out = out + "\r\n"
+        }
+        for x in 0..buf.w {
+            let cell = buf.cells[y * buf.w + x]
+            if cell.s != current {
+                out = out + sgr(cell.s)
+                current = cell.s
+            }
+            out = out + cell.g
+        }
+    }
+    // Always reset: the caller may hand the terminal back to a shell.
+    out = out + reset()
+    return out
+}
+
+// The same frame without a single escape: for pipes, logs and snapshots.
+pub fn render_plain(buf) {
+    let out = ""
+    for y in 0..buf.h {
+        for x in 0..buf.w {
+            out = out + buf.cells[y * buf.w + x].g
+        }
+        if y < buf.h - 1 {
+            out = out + "\n"
+        }
+    }
+    return out
+}
+
+// The escapes that turn `prev` into `next`: a cursor move per changed cell,
+// one SGR change when the style changes, and nothing for cells that match.
+// Applying the result to a terminal showing `prev` gives exactly `next`; the
+// test suite checks that on random frames.
+pub fn render_diff(prev, next) {
+    if prev.w != next.w or prev.h != next.h {
+        return render(next)
+    }
+    let out = ""
+    let current = no_style()
+    for y in 0..next.h {
+        for x in 0..next.w {
+            let before = prev.cells[y * next.w + x]
+            let after = next.cells[y * next.w + x]
+            if before.g != after.g or before.s != after.s {
+                out = out + move(y + 1, x + 1)
+                if after.s != current {
+                    out = out + sgr(after.s)
+                    current = after.s
+                }
+                out = out + after.g
+            }
+        }
+    }
+    if out != "" {
+        out = out + reset()
+    }
+    return out
+}
+
+// --- convenience -----------------------------------------------------------
+
+// A frame sized to the text, one row, no borders — handy for a HUD.
+pub fn line(s, style) {
+    let chars = str.split(s, "")
+    let buf = buffer(len(chars), 1, " ")
+    text(buf, 0, 0, s, style)
+    return buf
+}

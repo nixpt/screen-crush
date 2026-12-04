@@ -1,0 +1,354 @@
+import screen { clear, home, move, hide_cursor, show_cursor, alt_screen, reset, sgr, fg, bg, bold, dim, reverse, with_style, buffer, copy, put, text, fill, rect, box, render, render_diff, render_plain, line }
+import crush_test { suite_new, suite_test, suite_run, assert_eq, assert_true, assert_false, assert_contains }
+
+// --- helpers ---------------------------------------------------------------
+
+fn esc() {
+    return conv.chr(27)
+}
+
+fn count_of(haystack, needle) {
+    return len(str.split(haystack, needle)) - 1
+}
+
+fn lcg(state) {
+    return (state * 1103515245 + 12345) % 2147483648
+}
+
+fn glyphs() {
+    return ["#", ".", " ", "o", "@", "x"]
+}
+
+fn styles() {
+    return ["", "1", "31", "1;32", "48;5;17", "7"]
+}
+
+fn random_frame(w, h, seed) {
+    let frame = buffer(w, h, " ")
+    let state = seed
+    let gs = glyphs()
+    let ss = styles()
+    for y in 0..h {
+        for x in 0..w {
+            state = lcg(state)
+            let gi = (state / 65536) % len(gs)
+            state = lcg(state)
+            let si = (state / 65536) % len(ss)
+            put(frame, x, y, gs[gi], ss[si])
+        }
+    }
+    return frame
+}
+
+fn norm(style) {
+    if style == "" {
+        return "0"
+    }
+    return style
+}
+
+fn same_frame(a, b) {
+    if a.w != b.w or a.h != b.h {
+        return false
+    }
+    for i in 0..len(a.cells) {
+        if a.cells[i].g != b.cells[i].g {
+            return false
+        }
+        if norm(a.cells[i].s) != norm(b.cells[i].s) {
+            return false
+        }
+    }
+    return true
+}
+
+// A tiny ANSI interpreter: the narrow slice render_diff() emits (ESC[<row>;<col>H,
+// ESC[<params>m, and glyphs). It mutates a copy of `prev` the way a terminal
+// would, so a test can compare the result with `next`.
+fn decode(prev, text) {
+    let vt = copy(prev)
+    let chars = str.split(text, "")
+    let i = 0
+    let row = 0
+    let col = 0
+    let current = "0"
+    while i < len(chars) {
+        let ch = chars[i]
+        if ch == esc() {
+            let j = i + 1
+            if j < len(chars) and chars[j] == "[" {
+                j = j + 1
+            }
+            let params = ""
+            let final = ""
+            let done = false
+            while j < len(chars) and not done {
+                let cj = chars[j]
+                if cj == ";" or (cj >= "0" and cj <= "9") {
+                    params = params + cj
+                } else {
+                    final = cj
+                    done = true
+                }
+                j = j + 1
+            }
+            if final == "H" {
+                row = 0
+                col = 0
+                if params != "" {
+                    let parts = str.split(params, ";")
+                    row = conv.to_int(parts[0]) - 1
+                    col = conv.to_int(parts[1]) - 1
+                }
+            } else if final == "m" {
+                current = "0"
+                if params != "" {
+                    current = params
+                }
+            }
+            i = j
+        } else if ch == "\n" {
+            row = row + 1
+            col = 0
+            i = i + 1
+        } else if ch == "\r" {
+            i = i + 1
+        } else {
+            put(vt, col, row, ch, current)
+            col = col + 1
+            i = i + 1
+        }
+    }
+    return vt
+}
+
+fn round_trip(prev, next) {
+    return same_frame(decode(prev, render_diff(prev, next)), next)
+}
+
+// A terminal that changed size keeps no cells, so a full redraw is applied to
+// a blank screen of the new size.
+fn round_trip_resized(prev, next) {
+    return same_frame(decode(buffer(next.w, next.h, " "), render_diff(prev, next)), next)
+}
+
+// --- suites ----------------------------------------------------------------
+
+fn register_escapes(s) {
+    suite_test(s, "control sequences are the standard ones", || {
+        assert_eq(clear(), esc() + "[2J", "clear")
+        assert_eq(home(), esc() + "[H", "home")
+        assert_eq(move(1, 1), esc() + "[1;1H", "cursor to the corner")
+        assert_eq(move(24, 80), esc() + "[24;80H", "cursor to the last cell")
+        assert_eq(hide_cursor(), esc() + "[?25l", "hide")
+        assert_eq(show_cursor(), esc() + "[?25h", "show")
+        assert_eq(alt_screen(true), esc() + "[?1049h", "enter the alt screen")
+        assert_eq(alt_screen(false), esc() + "[?1049l", "leave it")
+        assert_eq(reset(), esc() + "[0m", "reset")
+        assert_eq(sgr("1;31"), esc() + "[1;31m", "any parameters")
+        assert_eq(sgr(""), reset(), "no parameters is a reset")
+    })
+
+    suite_test(s, "colours are SGR parameters", || {
+        assert_eq(fg("red"), "31", "red")
+        assert_eq(fg("bright_black"), "90", "the bright half")
+        assert_eq(fg("gray"), "90", "grey is grey")
+        assert_eq(bg("red"), "41", "background red")
+        assert_eq(bg("bright_white"), "107", "bright white background")
+        assert_eq(fg(200), "38;5;200", "a 256-colour foreground")
+        assert_eq(bg(17), "48;5;17", "a 256-colour background")
+        assert_eq(fg(0), "38;5;0", "index zero is a colour too")
+        assert_eq(fg("chartreuse"), "", "an unknown name has no code")
+        assert_eq(bg("chartreuse"), "", "and no background code")
+    })
+
+    suite_test(s, "styles compose", || {
+        assert_eq(bold(), "1", "bold")
+        assert_eq(dim(), "2", "dim")
+        assert_eq(reverse(), "7", "reverse")
+        assert_eq(with_style([bold(), fg("red")]), "1;31", "attribute and colour")
+        assert_eq(with_style([bg(200), bold()]), "48;5;200;1", "background first")
+        assert_eq(with_style([fg("chartreuse"), bold()]), "1", "empty parts drop out")
+        assert_eq(with_style([]), "", "nothing is plain")
+    })
+}
+
+fn register_buffer(s) {
+    suite_test(s, "a buffer is a sized grid", || {
+        let buf = buffer(4, 2, ".")
+        assert_eq(buf.w, 4, "width")
+        assert_eq(buf.h, 2, "height")
+        assert_eq(len(buf.cells), 8, "cells")
+        assert_eq(render_plain(buf), "....\n....", "filled")
+        let empty = buffer(0, 0, " ")
+        assert_eq(len(empty.cells), 0, "a zero buffer is legal")
+        assert_eq(render_plain(empty), "", "and prints nothing")
+    })
+
+    suite_test(s, "put writes one cell and clips at the edges", || {
+        let buf = buffer(3, 2, ".")
+        put(buf, 1, 0, "#", "1")
+        assert_eq(buf.cells[1].g, "#", "written")
+        assert_eq(buf.cells[1].s, "1", "with its style")
+        assert_eq(render_plain(buf), ".#.\n...", "and nowhere else")
+
+        put(buf, 0 - 1, 0, "X", "")
+        put(buf, 0, 0 - 1, "X", "")
+        put(buf, 3, 0, "X", "")
+        put(buf, 0, 2, "X", "")
+        put(buf, 999, 999, "X", "")
+        assert_eq(render_plain(buf), ".#.\n...", "out of range writes are ignored")
+
+        put(buf, 0, 0, "", "1")
+        assert_eq(buf.cells[0].g, ".", "an empty glyph is ignored")
+    })
+
+    suite_test(s, "a multi-byte glyph is stored whole", || {
+        let buf = buffer(2, 1, " ")
+        put(buf, 0, 0, "┌", "")
+        put(buf, 1, 0, "♠", "31")
+        assert_eq(buf.cells[0].g, "┌", "the box corner")
+        assert_eq(buf.cells[1].g, "♠", "the pip")
+        assert_eq(render_plain(buf), "┌♠", "both render as one cell each")
+    })
+
+    suite_test(s, "text writes a run and drops what runs off the edge", || {
+        let buf = buffer(5, 1, " ")
+        text(buf, 1, 0, "abc", "")
+        assert_eq(render_plain(buf), " abc ", "placed at x=1")
+        text(buf, 2, 0, "XYZW", "1")
+        assert_eq(render_plain(buf), " aXYZ", "truncated at the right edge")
+        text(buf, 0 - 1, 0, "hi", "")
+        assert_eq(render_plain(buf), "iaXYZ", "the character at x=-1 is dropped")
+        let wide = buffer(4, 1, " ")
+        text(wide, 0, 0, "┌─┐♠", "")
+        assert_eq(render_plain(wide), "┌─┐♠", "one glyph per cell, no byte slicing")
+    })
+
+    suite_test(s, "fill paints a region and nothing outside it", || {
+        let buf = buffer(4, 3, ".")
+        fill(buf, 1, 1, 2, 1, "=", "7")
+        assert_eq(render_plain(buf), "....\n.==.\n....", "the middle row")
+        assert_eq(buf.cells[5].s, "7", "with the style")
+        fill(buf, 3, 0, 5, 5, "!", "")
+        assert_eq(render_plain(buf), "...!\n.==!\n...!", "clipped to the right edge")
+    })
+
+    suite_test(s, "rect draws an ASCII frame", || {
+        let buf = buffer(5, 4, " ")
+        rect(buf, 0, 0, 5, 4, "")
+        assert_eq(render_plain(buf), "+---+\n|   |\n|   |\n+---+", "a hollow frame")
+        assert_eq(count_of(render_plain(buf), "+"), 4, "four corners")
+    })
+
+    suite_test(s, "box draws a box-drawing frame", || {
+        let buf = buffer(4, 3, " ")
+        box(buf, 0, 0, 4, 3, "")
+        assert_eq(render_plain(buf), "┌──┐\n│  │\n└──┘", "the rounded frame")
+        let tiny = buffer(1, 1, " ")
+        rect(tiny, 0, 0, 1, 1, "")
+        assert_eq(render_plain(tiny), "+", "a one-cell rect is a corner")
+        let none = buffer(2, 2, ".")
+        rect(none, 0, 0, 0, 0, "")
+        assert_eq(render_plain(none), "..\n..", "a zero rect draws nothing")
+    })
+
+    suite_test(s, "line builds a frame around a string", || {
+        let buf = line("hi", "32")
+        assert_eq(render_plain(buf), "hi", "the text")
+        assert_eq(buf.w, 2, "sized to it")
+        assert_eq(buf.cells[0].s, "32", "styled")
+    })
+}
+
+fn register_render(s) {
+    suite_test(s, "render is a whole frame", || {
+        let buf = buffer(3, 2, ".")
+        put(buf, 1, 1, "#", "31")
+        let frame = render(buf)
+        assert_true(str.starts_with(frame, home()), "starts at home")
+        assert_eq(count_of(frame, "\r\n"), 1, "one row break")
+        assert_eq(count_of(frame, esc() + "[31m"), 1, "the style is applied once")
+        assert_contains(frame, esc() + "[31m#", "to the right cell")
+        assert_true(str.ends_with(frame, reset()), "ends with a reset so the shell is clean")
+    })
+
+    suite_test(s, "render is plain when nothing is styled", || {
+        let buf = buffer(2, 1, "a")
+        let frame = render(buf)
+        assert_eq(frame, home() + esc() + "[0maa" + reset(), "home, one reset, the glyphs, a reset")
+        assert_eq(count_of(frame, esc() + "[31m"), 0, "no colour was asked for")
+    })
+
+    suite_test(s, "render_plain has no escapes at all", || {
+        let buf = buffer(3, 2, " ")
+        text(buf, 0, 0, "ab", "1")
+        text(buf, 2, 1, "c", "31")
+        assert_eq(render_plain(buf), "ab \n  c", "exactly the glyphs and newlines")
+        assert_eq(count_of(render_plain(buf), esc()), 0, "not one escape")
+    })
+
+    suite_test(s, "a diff is empty when nothing changed", || {
+        let buf = random_frame(6, 4, 3)
+        assert_eq(render_diff(buf, copy(buf)), "", "no escapes for a still screen")
+    })
+
+    suite_test(s, "a diff changes only what moved", || {
+        let prev = buffer(4, 2, ".")
+        let next = copy(prev)
+        put(next, 2, 1, "#", "")
+        let diff = render_diff(prev, next)
+        assert_eq(diff, move(2, 3) + sgr("") + "#" + reset(), "one move, one reset, one glyph, a closing reset")
+        assert_eq(count_of(diff, esc() + "["), 3, "no full-frame redraw")
+        assert_eq(round_trip(prev, next), true, "and it lands on the right cell")
+
+        let styled = copy(next)
+        put(styled, 2, 1, "#", "1;32")
+        assert_contains(render_diff(next, styled), esc() + "[1;32m#", "a style-only change is emitted")
+        assert_eq(round_trip(next, styled), true, "and applies")
+    })
+
+    suite_test(s, "a diff onto a different size redraws", || {
+        let wide = random_frame(8, 3, 9)
+        let tall = random_frame(4, 5, 10)
+        assert_eq(render_diff(wide, tall), render(tall), "a full frame")
+        assert_eq(round_trip_resized(wide, tall), true, "which still lands on a resized screen")
+    })
+
+    suite_test(s, "a diff restores random frames exactly", || {
+        let bad = []
+        let seed = 1
+        while seed <= 12 {
+            let prev = random_frame(10, 6, seed)
+            let next = random_frame(10, 6, seed * 7 + 3)
+            if not round_trip(prev, next) {
+                bad.push(seed)
+            }
+            seed = seed + 1
+        }
+        assert_eq(bad, [], "seeds where the diff did not reproduce the frame")
+    })
+
+    suite_test(s, "every single-cell change survives a diff", || {
+        let prev = buffer(5, 3, ".")
+        let bad = []
+        for y in 0..3 {
+            for x in 0..5 {
+                let next = copy(prev)
+                put(next, x, y, "@", "7")
+                if not round_trip(prev, next) {
+                    bad.push(conv.to_str(x) + "," + conv.to_str(y))
+                }
+            }
+        }
+        assert_eq(bad, [], "cells whose change was lost")
+    })
+}
+
+fn main() {
+    let s = suite_new("src/screen.crush", "tests/test_screen.crush")
+    register_escapes(s)
+    register_buffer(s)
+    register_render(s)
+    suite_run(s, "text", "")
+}
